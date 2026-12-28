@@ -1,0 +1,23 @@
+# Copy to config/config.toml and adjust for your machine.
+# Relative paths are resolved against this file's directory.
+# Any key can be overridden with SDE_<KEY>, for example SDE_DATABASE_URL.
+
+[catalog]
+# Local PostgreSQL over the default Unix socket, using your OS user.
+# Supply credentials through PGPASSWORD or ~/.pgpass if your server needs them.
+database_url = "postgresql:///seismic"
+
+[storage]
+data_dir = "../data"
+partition_duration_s = 2.0
+row_group_size = 8192
+compression = "zstd"
+
+[limits]
+max_query_samples = 250000
+max_generated_samples = 5000000
+
+[server]
+host = "127.0.0.1"
+port = 8000
+frontend_dir = "../frontend/dist"
