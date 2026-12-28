@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
@@ -13,101 +14,39 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from .errors import CatalogUnavailableError, ConflictError, NotFoundError
+from .migrations import CURRENT_VERSION, migrate
 from .storage import StoredFile
 from .timeaxis import from_us, to_us
 
-SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS sources (
-    id          UUID PRIMARY KEY,
-    name        TEXT NOT NULL,
-    kind        TEXT NOT NULL,
-    raw_path    TEXT NOT NULL UNIQUE,
-    checksum    TEXT NOT NULL,
-    metadata    JSONB NOT NULL,
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS datasets (
-    id                     UUID PRIMARY KEY,
-    name                   TEXT NOT NULL,
-    source_id              UUID NOT NULL UNIQUE REFERENCES sources(id),
-    start_time             TIMESTAMPTZ NOT NULL,
-    end_time               TIMESTAMPTZ NOT NULL,
-    sampling_frequency_hz  DOUBLE PRECISION NOT NULL CHECK (sampling_frequency_hz > 0),
-    n_samples              INTEGER NOT NULL CHECK (n_samples > 0),
-    n_channels             INTEGER NOT NULL CHECK (n_channels > 0),
-    channel_spacing_m      DOUBLE PRECISION NOT NULL,
-    distance_origin_m      DOUBLE PRECISION NOT NULL,
-    units                  TEXT NOT NULL,
-    data_type              TEXT NOT NULL,
-    schema_version         INTEGER NOT NULL,
-    storage_layout         TEXT NOT NULL,
-    partition_duration_s   DOUBLE PRECISION NOT NULL,
-    row_group_size         INTEGER NOT NULL,
-    compression            TEXT NOT NULL,
-    processing_history     JSONB NOT NULL DEFAULT '[]',
-    created_at             TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS parquet_files (
-    id               BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    dataset_id       UUID NOT NULL REFERENCES datasets(id) ON DELETE CASCADE,
-    partition_index  INTEGER NOT NULL,
-    path             TEXT NOT NULL UNIQUE,
-    start_time       TIMESTAMPTZ NOT NULL,
-    end_time         TIMESTAMPTZ NOT NULL,
-    min_channel      INTEGER NOT NULL,
-    max_channel      INTEGER NOT NULL,
-    row_count        BIGINT NOT NULL,
-    file_size        BIGINT NOT NULL,
-    compression      TEXT NOT NULL,
-    UNIQUE (dataset_id, partition_index),
-    CHECK (end_time >= start_time),
-    CHECK (max_channel >= min_channel)
-);
-
-CREATE TABLE IF NOT EXISTS ingestion_records (
-    id             UUID PRIMARY KEY,
-    source_id      UUID REFERENCES sources(id),
-    dataset_id     UUID REFERENCES datasets(id) ON DELETE SET NULL,
-    input_path     TEXT NOT NULL,
-    status         TEXT NOT NULL CHECK (status IN ('succeeded', 'failed')),
-    options        JSONB NOT NULL,
-    files_written  INTEGER NOT NULL DEFAULT 0,
-    rows_written   BIGINT NOT NULL DEFAULT 0,
-    error          TEXT,
-    started_at     TIMESTAMPTZ NOT NULL,
-    finished_at    TIMESTAMPTZ NOT NULL
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS sources_checksum_idx ON sources (checksum);
-CREATE INDEX IF NOT EXISTS datasets_created_idx ON datasets (created_at DESC);
-CREATE INDEX IF NOT EXISTS datasets_time_idx ON datasets (start_time, end_time);
-CREATE INDEX IF NOT EXISTS parquet_files_time_idx ON parquet_files (dataset_id, start_time, end_time);
-CREATE INDEX IF NOT EXISTS parquet_files_channel_idx ON parquet_files (dataset_id, min_channel, max_channel);
-CREATE INDEX IF NOT EXISTS ingestion_records_time_idx ON ingestion_records (started_at DESC);
-"""
-
+# Logical datasets report the totals of their primary (oldest) layout.
 _DATASET_SUMMARY = """
-SELECT d.*, s.kind AS source_kind,
-       COALESCE(f.file_count, 0) AS file_count,
-       COALESCE(f.row_count, 0)::BIGINT AS row_count,
-       COALESCE(f.storage_bytes, 0)::BIGINT AS storage_bytes
+SELECT d.*, l.id AS layout_id, l.layout_count, l.strategy AS partition_strategy,
+       l.compression AS compression, l.row_group_size AS row_group_size,
+       COALESCE(l.partition_duration_s, d.partition_duration_s) AS partition_duration_s,
+       l.strategy || '_partitioned_v1' AS storage_layout,
+       l.file_count, l.row_count, l.storage_bytes, s.kind AS source_kind,
+       (SELECT COALESCE(sum(x.storage_bytes), 0)::BIGINT FROM storage_layouts x WHERE x.dataset_id = d.id)
+         AS total_storage_bytes
 FROM datasets d
 JOIN sources s ON s.id = d.source_id
-LEFT JOIN LATERAL (
-    SELECT count(*) AS file_count, sum(row_count) AS row_count, sum(file_size) AS storage_bytes
-    FROM parquet_files p WHERE p.dataset_id = d.id
-) f ON TRUE
+JOIN LATERAL (
+    SELECT sl.*, count(*) OVER () AS layout_count FROM storage_layouts sl
+    WHERE sl.dataset_id = d.id ORDER BY sl.created_at, sl.id LIMIT 1
+) l ON TRUE
 """
 
 
 class Catalog:
     def __init__(self, database_url: str) -> None:
         self.database_url = database_url
+        self._shared: ContextVar[psycopg.Connection | None] = ContextVar("catalog_connection", default=None)
 
     @contextmanager
     def connect(self) -> Iterator[psycopg.Connection]:
+        shared = self._shared.get()
+        if shared is not None:
+            yield shared
+            return
         try:
             conn = psycopg.connect(self.database_url, row_factory=dict_row, connect_timeout=5)
         except psycopg.OperationalError as exc:
@@ -115,17 +54,32 @@ class Catalog:
         with conn:
             yield conn
 
+    @contextmanager
+    def session(self) -> Iterator[None]:
+        """Reuse one connection for the catalog calls made inside this block."""
+        if self._shared.get() is not None:
+            yield
+            return
+        with self.connect() as conn:
+            token = self._shared.set(conn)
+            try:
+                yield
+            finally:
+                self._shared.reset(token)
+
     def initialize(self) -> None:
         with self.connect() as conn:
-            conn.execute(SCHEMA_SQL)
+            migrate(conn)
 
     def ping(self) -> None:
         with self.connect() as conn:
             try:
-                conn.execute("SELECT 1 FROM ingestion_records LIMIT 1")
+                row = conn.execute("SELECT max(version) AS v FROM schema_migrations").fetchone()
+                if row["v"] != CURRENT_VERSION:
+                    raise CatalogUnavailableError("Catalog schema is out of date. Run `seismic-explorer init-db`.")
             except psycopg.errors.UndefinedTable as exc:
                 raise CatalogUnavailableError(
-                    "Catalog schema is missing. Run `seismic-explorer init-db`."
+                    "Catalog schema is missing or out of date. Run `seismic-explorer init-db`."
                 ) from exc
 
     # Sources
@@ -159,8 +113,8 @@ class Catalog:
             return conn.execute(_SOURCES + " ORDER BY s.created_at DESC").fetchall()
 
     @contextmanager
-    def source_lock(self, source_id: UUID) -> Iterator[None]:
-        """Serialize ingestion of one source across processes."""
+    def source_lock(self, source_id: UUID, message: str = "This source is already being imported") -> Iterator[None]:
+        """Serialize changes to one source or dataset across processes."""
         key = source_id.int & 0x7FFF_FFFF_FFFF_FFFF
         try:
             conn = psycopg.connect(self.database_url, autocommit=True, connect_timeout=5)
@@ -168,30 +122,18 @@ class Catalog:
             raise CatalogUnavailableError(f"Cannot connect to PostgreSQL: {str(exc).strip()}") from exc
         try:
             if not conn.execute("SELECT pg_try_advisory_lock(%s)", (key,)).fetchone()[0]:
-                raise ConflictError("This source is already being imported")
+                raise ConflictError(message)
             yield
         finally:
             conn.close()
 
     # Datasets and files
-    def register_dataset(self, dataset: dict[str, Any], files: list[StoredFile],
+    def register_dataset(self, dataset: dict[str, Any], layout: dict[str, Any], files: list[StoredFile],
                          record: dict[str, Any]) -> None:
-        columns = list(dataset)
-        values = [Jsonb(v) if isinstance(v, (dict, list)) else v for v in dataset.values()]
         try:
             with self.connect() as conn:
-                conn.execute(
-                    f"INSERT INTO datasets ({', '.join(columns)}) VALUES ({', '.join(['%s'] * len(columns))})",
-                    values,
-                )
-                with conn.cursor() as cur:
-                    cur.executemany(
-                        """INSERT INTO parquet_files (dataset_id, partition_index, path, start_time, end_time,
-                               min_channel, max_channel, row_count, file_size, compression)
-                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                        [(dataset["id"], f.partition_index, f.path, from_us(f.start_us), from_us(f.end_us),
-                          f.min_channel, f.max_channel, f.row_count, f.file_size, f.compression) for f in files],
-                    )
+                _insert(conn, "datasets", dataset)
+                self._insert_layout(conn, layout, files)
                 self._insert_record(conn, record)
         except psycopg.errors.UniqueViolation as exc:
             raise ConflictError("This source has already been imported") from exc
@@ -207,24 +149,102 @@ class Catalog:
             raise NotFoundError(f"Dataset {dataset_id} not found")
         return row
 
-    def list_files(self, dataset_id: UUID) -> list[StoredFile]:
+    # Storage layouts and files
+    def add_layout(self, layout: dict[str, Any], files: list[StoredFile]) -> None:
+        with self.connect() as conn:
+            self._insert_layout(conn, layout, files)
+
+    @staticmethod
+    def _insert_layout(conn: psycopg.Connection, layout: dict[str, Any], files: list[StoredFile]) -> None:
+        _insert(conn, "storage_layouts", {
+            **layout,
+            "file_count": len(files),
+            "row_count": sum(f.row_count for f in files),
+            "storage_bytes": sum(f.file_size for f in files),
+        })
+        with conn.cursor() as cur:
+            cur.executemany(
+                """INSERT INTO parquet_files (dataset_id, layout_id, partition_index, path, start_time, end_time,
+                       min_channel, max_channel, row_count, file_size, compression)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                [(layout["dataset_id"], layout["id"], f.partition_index, f.path, from_us(f.start_us),
+                  from_us(f.end_us), f.min_channel, f.max_channel, f.row_count, f.file_size, f.compression)
+                 for f in files],
+            )
+
+    def list_layouts(self, dataset_id: UUID) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            return conn.execute(
+                "SELECT * FROM storage_layouts WHERE dataset_id = %s ORDER BY created_at, id", (dataset_id,)
+            ).fetchall()
+
+    def get_layout(self, layout_id: UUID, dataset_id: UUID | None = None) -> dict[str, Any]:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM storage_layouts WHERE id = %s", (layout_id,)).fetchone()
+        if row is None or (dataset_id is not None and row["dataset_id"] != dataset_id):
+            raise NotFoundError(f"Storage layout {layout_id} not found")
+        return row
+
+    def delete_layout(self, layout_id: UUID) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM storage_layouts WHERE id = %s", (layout_id,))
+
+    def list_files(self, layout_id: UUID) -> list[StoredFile]:
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM parquet_files WHERE dataset_id = %s ORDER BY partition_index", (dataset_id,)
+                "SELECT * FROM parquet_files WHERE layout_id = %s ORDER BY partition_index", (layout_id,)
             ).fetchall()
         return [_stored_file(r) for r in rows]
 
-    def find_files(self, dataset_id: UUID, start_us: int, end_us: int,
-                   min_channel: int, max_channel: int) -> list[StoredFile]:
+    def find_files(self, layout: dict[str, Any], start_us: int, end_us: int,
+                   min_channel: int, max_channel: int) -> tuple[int, list[StoredFile]]:
+        """Return the candidate count and the files overlapping both ranges.
+
+        Candidates are the files matching along the layout's primary partition axis
+        (space for spatial layouts, time otherwise).
+        """
+        time_clause = "start_time <= %s AND end_time >= %s"
+        space_clause = "min_channel <= %s AND max_channel >= %s"
+        params = (layout["id"], max_channel, min_channel) if layout["strategy"] == "spatial" \
+            else (layout["id"], from_us(end_us), from_us(start_us))
+        clause = space_clause if layout["strategy"] == "spatial" else time_clause
         with self.connect() as conn:
             rows = conn.execute(
-                """SELECT * FROM parquet_files
-                   WHERE dataset_id = %s AND start_time <= %s AND end_time >= %s
-                     AND min_channel <= %s AND max_channel >= %s
-                   ORDER BY partition_index""",
-                (dataset_id, from_us(end_us), from_us(start_us), max_channel, min_channel),
+                f"SELECT * FROM parquet_files WHERE layout_id = %s AND {clause} ORDER BY partition_index", params
             ).fetchall()
-        return [_stored_file(r) for r in rows]
+        candidates = [_stored_file(r) for r in rows]
+        return len(candidates), [
+            f for f in candidates
+            if f.start_us <= end_us and f.end_us >= start_us and f.min_channel <= max_channel and f.max_channel >= min_channel
+        ]
+
+    # Benchmarks
+    def add_benchmark(self, run: dict[str, Any], results: list[dict[str, Any]]) -> None:
+        with self.connect() as conn:
+            _insert(conn, "benchmark_runs", run)
+            for result in results:
+                _insert(conn, "benchmark_results", {"run_id": run["id"], **result})
+
+    def list_benchmarks(self, dataset_id: UUID | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            return conn.execute(
+                """SELECT b.*, d.name AS dataset_name FROM benchmark_runs b JOIN datasets d ON d.id = b.dataset_id
+                   WHERE %(d)s::uuid IS NULL OR b.dataset_id = %(d)s ORDER BY b.created_at DESC LIMIT %(n)s""",
+                {"d": dataset_id, "n": limit},
+            ).fetchall()
+
+    def get_benchmark(self, run_id: UUID) -> dict[str, Any]:
+        with self.connect() as conn:
+            run = conn.execute(
+                "SELECT b.*, d.name AS dataset_name FROM benchmark_runs b JOIN datasets d ON d.id = b.dataset_id "
+                "WHERE b.id = %s", (run_id,)).fetchone()
+            if run is None:
+                raise NotFoundError(f"Benchmark {run_id} not found")
+            rows = conn.execute(
+                "SELECT * FROM benchmark_results WHERE run_id = %s ORDER BY id", (run_id,)).fetchall()
+        run["results"] = [{"layout_key": r["layout_key"], "layout_exists": r["layout_id"] is not None,
+                           "pattern": r["pattern"], **r["metrics"]} for r in rows]
+        return run
 
     # Ingestion records
     def add_record(self, record: dict[str, Any]) -> None:
@@ -253,6 +273,14 @@ class Catalog:
 _SOURCES = """
 SELECT s.*, d.id AS dataset_id FROM sources s LEFT JOIN datasets d ON d.source_id = s.id
 """
+
+
+def _insert(conn: psycopg.Connection, table: str, row: dict[str, Any]) -> None:
+    columns = list(row)
+    values = [Jsonb(v) if isinstance(v, (dict, list)) else v for v in row.values()]
+    conn.execute(
+        f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join(['%s'] * len(columns))})", values
+    )
 
 
 def _stored_file(row: dict[str, Any]) -> StoredFile:

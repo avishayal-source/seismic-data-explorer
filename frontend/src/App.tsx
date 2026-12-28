@@ -3,13 +3,23 @@ import { api, errorMessage, type AppConfig, type Dataset, type Source } from "./
 import { CreatePanel } from "./CreatePanel";
 import { Explorer } from "./Explorer";
 import { fmt, formatBytes } from "./explore";
+import { PerformanceLab } from "./PerformanceLab";
+import { parseRoute, routeHash, type View } from "./routes";
+import { StorageManager } from "./StorageManager";
 import { ErrorBox, Loading } from "./ui";
+
+const VIEWS: [View, string][] = [
+  ["explorer", "Explorer"],
+  ["storage", "Storage Manager"],
+  ["performance", "Performance Lab"],
+];
 
 export function App() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [datasets, setDatasets] = useState<Dataset[]>([]);
   const [sources, setSources] = useState<Source[]>([]);
-  const [selected, setSelected] = useState<string | null>(() => location.hash.slice(1) || null);
+  const [route, setRoute] = useState(() => parseRoute(location.hash));
+  const [selected, setSelected] = useState<string | null>(route.dataset);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -37,16 +47,38 @@ export function App() {
 
   useEffect(() => {
     load();
+    const onHash = () => {
+      const next = parseRoute(location.hash);
+      setRoute(next);
+      if (next.dataset) setSelected(next.dataset);
+    };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
   }, [load]);
 
   useEffect(() => {
-    if (selected) history.replaceState(null, "", `#${selected}`);
-  }, [selected]);
+    if (selected) history.replaceState(null, "", routeHash(route.view, selected));
+  }, [selected, route.view]);
+
+  const current = datasets.find((d) => d.id === selected);
+  const empty = (
+    <section className="card empty">
+      <h2>Nothing to explore yet</h2>
+      <p className="muted">Use the generator in the Explorer to create synthetic seismic data, then import it.</p>
+    </section>
+  );
 
   return (
     <>
       <header className="topbar">
         <h1>Seismic Data Explorer</h1>
+        <nav aria-label="Views">
+          {VIEWS.map(([view, label]) => (
+            <a key={view} href={routeHash(view, selected)} aria-current={route.view === view ? "page" : undefined}>
+              {label}
+            </a>
+          ))}
+        </nav>
         <span className={`status ${error ? "bad" : loading ? "" : "good"}`}>
           {error ? "Unavailable" : loading ? "Connecting" : "Connected"}
         </span>
@@ -58,6 +90,17 @@ export function App() {
       ) : error || !config ? (
         <main className="center">
           <ErrorBox message={error ?? "Missing configuration."} onRetry={load} />
+        </main>
+      ) : route.view === "storage" ? (
+        <main className="page">
+          {current ? (
+            <StorageManager config={config} datasets={datasets} dataset={current} onSelect={setSelected}
+              onChange={async () => { await refresh(); }} />
+          ) : empty}
+        </main>
+      ) : route.view === "performance" ? (
+        <main className="page">
+          {current ? <PerformanceLab config={config} datasets={datasets} dataset={current} onSelect={setSelected} /> : empty}
         </main>
       ) : (
         <div className="layout">
@@ -72,14 +115,11 @@ export function App() {
                 <ul className="dataset-list" aria-label="Datasets">
                   {datasets.map((d) => (
                     <li key={d.id}>
-                      <button
-                        type="button"
-                        aria-current={d.id === selected}
-                        onClick={() => setSelected(d.id)}
-                      >
+                      <button type="button" aria-current={d.id === selected} onClick={() => setSelected(d.id)}>
                         <strong>{d.name}</strong>
                         <small>
-                          {fmt(d.duration_s)} s · {d.n_channels} ch · {formatBytes(d.storage_bytes)}
+                          {fmt(d.duration_s)} s · {d.n_channels} ch · {formatBytes(d.total_storage_bytes)}
+                          {d.layout_count > 1 && ` · ${d.layout_count} layouts`}
                         </small>
                       </button>
                     </li>
@@ -100,14 +140,7 @@ export function App() {
             />
           </aside>
           <main className="content">
-            {selected ? (
-              <Explorer key={selected} id={selected} limit={config.max_query_samples} />
-            ) : (
-              <section className="card empty">
-                <h2>Nothing to explore yet</h2>
-                <p className="muted">Use the generator to create synthetic seismic data, then import it.</p>
-              </section>
-            )}
+            {selected ? <Explorer key={selected} id={selected} limit={config.max_query_samples} /> : empty}
           </main>
         </div>
       )}

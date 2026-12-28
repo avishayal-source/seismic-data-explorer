@@ -1,12 +1,15 @@
 # Seismic Data Explorer
 
-A standalone application for generating synthetic seismic data, storing it in time-partitioned Parquet files, cataloging it in PostgreSQL, and exploring it in a browser.
+A standalone application for generating synthetic seismic data, storing it in partitioned Parquet layouts, cataloging it in PostgreSQL, exploring it in a browser, and comparing how layouts perform.
 
 ## Features
 
 - A deterministic synthetic generator with background noise, a sinusoid, and propagating or localized events.
-- Validated ingestion of the NumPy-based `seismic-raw` format into Parquet, with configurable partition length, row-group size and compression.
-- A PostgreSQL catalog of sources, datasets, Parquet files and ingestion records.
+- Validated ingestion of the NumPy-based `seismic-raw` format into Parquet.
+- Time, spatial and combined time-spatial partitioning, with configurable row-group size, compression and compression level.
+- Several physical storage layouts per dataset, managed and inspected in the Storage Manager.
+- The Performance Lab, which benchmarks layouts on repeatable query patterns and checks that results match.
+- A PostgreSQL catalog of sources, datasets, layouts, Parquet files, ingestion records and benchmarks.
 - Selective queries by time and channel range, with a sample limit and execution statistics.
 - A React and Plotly explorer with dataset management, a heatmap and channel waveforms.
 
@@ -45,6 +48,10 @@ Open http://127.0.0.1:8000. `scripts/start.sh` creates the catalog schema when i
 
 Data is written to `data/` by default.
 
+### Upgrading from the initial release
+
+Back up the database (`pg_dump seismic > seismic.sql`) and `data/`, pull the new code, rerun `scripts/setup.sh`, and then run `scripts/start.sh`. The catalog is migrated automatically. Existing Parquet files stay where they are and become each dataset's "Original" layout. See [docs/architecture.md](docs/architecture.md#migration).
+
 For frontend development, keep `scripts/start.sh` running and start `npm run dev` in `frontend`.
 
 ## Command line
@@ -55,7 +62,27 @@ For frontend development, keep `scripts/start.sh` running and start `npm run dev
 .venv/bin/seismic-explorer generate --help
 ```
 
+```bash
+.venv/bin/seismic-explorer --config config/config.toml add-layout <dataset-id> --strategy spatial --channels-per-partition 8 --compression snappy
+.venv/bin/seismic-explorer --config config/config.toml add-layout <dataset-id> --strategy time_spatial --partition-duration-s 2 --channels-per-partition 16 --compression zstd --compression-level 3
+.venv/bin/seismic-explorer --config config/config.toml benchmark <dataset-id> --repetitions 10 --seed 7 --pattern small_region --pattern full
+```
+
 `generate` needs no database.
+
+## Comparing layouts
+
+1. Import a dataset in the Explorer.
+2. In **Storage Manager**, add layouts with the strategies you want to compare and inspect their partition maps and files.
+3. In **Performance Lab**, choose the layouts and query patterns, set repetitions, and run the benchmark.
+
+You can also query a specific layout over the API:
+
+```bash
+curl "http://127.0.0.1:8000/api/datasets/<dataset-id>/measurements?layout_id=<layout-id>&min_channel=0&max_channel=7"
+```
+
+Compression ratio is the raw float32 payload size divided by the layout's total Parquet size. Higher is better.
 
 ## Tests
 
@@ -77,9 +104,13 @@ Integration and browser tests use `SDE_TEST_DATABASE_URL` (default `postgresql:/
 ## Known limitations
 
 - Datasets must be a complete, uniformly sampled grid. Missing or invalid samples are rejected.
-- Generation and ingestion run inside the request, so very large datasets block that request.
+- Generation, ingestion, layout creation and benchmarks run inside the request, so large jobs block that request.
 - Large datasets must be viewed in windows that fit `max_query_samples`. There is no downsampling.
-- Sources and datasets cannot be deleted from the UI or API.
+- All strategies use the same time-ordered long row format. Only the partitioning and Parquet options differ.
+- Benchmarks do not clear the operating system cache, and the first repetition can be slower than the rest. Each query also pays a fixed catalog lookup cost.
+- Additional layouts each store a full copy of the dataset. The last layout of a dataset cannot be deleted.
+- Layouts can be deleted, but whole datasets and sources cannot.
+- Compression level is recorded in the catalog. Parquet footers store only the codec.
 - The catalog records absolute raw-source paths, so moving `data/` leaves unimported sources unresolved.
 - The application has no authentication and is intended for local use.
-- Signal processing, event detection, benchmarking and alternative storage layouts are not part of this release.
+- Signal processing, event detection, background jobs and automatic layout selection are not part of this release.

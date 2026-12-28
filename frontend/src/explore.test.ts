@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { Dataset } from "./api";
+import type { ParquetFile } from "./api";
+import { parseRoute, routeHash } from "./routes";
+import { estimateFiles, partitionGrid, partitionMap } from "./storage";
 import { estimateSamples, formatBytes, fullSelection, initialSelection, selectionError, timeAt, toQuery } from "./explore";
 
 const dataset = {
@@ -43,5 +46,26 @@ describe("explore helpers", () => {
   it("formats bytes", () => {
     expect(formatBytes(512)).toBe("512 B");
     expect(formatBytes(2048)).toBe("2.00 KB");
+  });
+});
+
+describe("routes and storage", () => {
+  it("parses view routes and legacy dataset hashes", () => {
+    expect(parseRoute("#abc")).toEqual({ view: "explorer", dataset: "abc" });
+    expect(parseRoute("#/storage/abc")).toEqual({ view: "storage", dataset: "abc" });
+    expect(parseRoute("")).toEqual({ view: "explorer", dataset: null });
+    expect(routeHash("performance", "x")).toBe("#/performance/x");
+  });
+
+  it("estimates partition counts and tiles a partition map", () => {
+    expect(estimateFiles(dataset, "time_spatial", 1, 4)).toBe(30);
+    expect(estimateFiles(dataset, "spatial", 1, 4)).toBe(3);
+    const file = (i: number, s: number, e: number, c0: number, c1: number) =>
+      ({ partition_index: i, start_time: timeAt(dataset, s), end_time: timeAt(dataset, e), min_channel: c0, max_channel: c1, file_size: 1024 }) as ParquetFile;
+    const files = [file(0, 0, 0.99, 0, 4), file(1, 0, 0.99, 5, 9), file(2, 1, 1.99, 0, 4), file(3, 1, 1.99, 5, 9)];
+    const grid = partitionGrid(partitionMap(dataset, files), files);
+    expect(grid.x).toEqual([0, 1, 2]);
+    expect(grid.y).toEqual([100, 125, 150]);
+    expect(grid.customdata).toEqual([[0, 2], [1, 3]]);
   });
 });

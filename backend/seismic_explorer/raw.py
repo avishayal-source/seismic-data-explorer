@@ -117,3 +117,12 @@ def load_raw(directory: str | Path, *, chunk_samples: int = 1 << 20) -> RawDatas
             raise RawFormatError(f"{MEASUREMENTS_FILE} contains NaN or infinite values near sample {start}")
 
     return RawDataset(directory, metadata, measurements)
+
+
+def source_checksum(meta: RawMetadata) -> str:
+    """Identify a measurement series by its values and coordinates."""
+    identity = "|".join(map(str, (
+        meta.measurements_sha256, to_us(meta.start_time), meta.sampling_frequency_hz,
+        meta.channel_spacing_m, meta.distance_origin_m,
+    )))
+    return hashlib.sha256(identity.encode()).hexdigest()
