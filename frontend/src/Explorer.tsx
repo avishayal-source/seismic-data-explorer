@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { api, errorMessage, type DatasetDetail, type Measurements, type ParquetFile } from "./api";
+import { api, errorMessage, type DatasetDetail, type Measurements, type ParquetFile, type StorageLayout } from "./api";
 import {
   colorLimit, estimateSamples, fmt, formatBytes, fullSelection, heatmapGrid, initialSelection,
   offsetOf, selectionError, toQuery, waveform, type Selection,
 } from "./explore";
 import { Plot } from "./Plot";
-import { ErrorBox, Field, Loading, Stat } from "./ui";
+import { describeLayout, ErrorBox, Field, isAbort, Loading, Stat } from "./ui";
 
 type Draft = Record<keyof Selection, string>;
 const KEYS: [keyof Selection, string][] = [
@@ -19,18 +19,16 @@ const toDraft = (s: Selection) => Object.fromEntries(KEYS.map(([k]) => [k, Strin
 const fromDraft = (d: Draft) =>
   Object.fromEntries(KEYS.map(([k]) => [k, d[k].trim() === "" ? NaN : Number(d[k])])) as unknown as Selection;
 
-const isAbort = (e: unknown) => e instanceof DOMException && e.name === "AbortError";
-
 export function Explorer({ id, limit }: { id: string; limit: number }) {
-  const [meta, setMeta] = useState<{ dataset: DatasetDetail; files: ParquetFile[] } | null>(null);
+  const [meta, setMeta] = useState<{ dataset: DatasetDetail; files: ParquetFile[]; layouts: StorageLayout[] } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     const controller = new AbortController();
     setError(null);
-    Promise.all([api.dataset(id, controller.signal), api.files(id, controller.signal)])
-      .then(([dataset, files]) => setMeta({ dataset, files }))
+    Promise.all([api.dataset(id, controller.signal), api.files(id, controller.signal), api.layouts(id, controller.signal)])
+      .then(([dataset, files, layouts]) => setMeta({ dataset, files, layouts }))
       .catch((e) => !isAbort(e) && setError(errorMessage(e)));
     return () => controller.abort();
   }, [id, attempt]);
@@ -40,7 +38,7 @@ export function Explorer({ id, limit }: { id: string; limit: number }) {
   return (
     <div className="stack">
       <Overview dataset={meta.dataset} files={meta.files} />
-      <QueryView dataset={meta.dataset} limit={limit} />
+      <QueryView dataset={meta.dataset} limit={limit} layouts={meta.layouts} />
     </div>
   );
 }
@@ -71,7 +69,7 @@ function Overview({ dataset: d, files }: { dataset: DatasetDetail; files: Parque
           <div><dt>Source</dt><dd>{d.source_kind} <span className="mono">{d.source_id.slice(0, 8)}</span></dd></div>
           <div><dt>Units / type</dt><dd>{d.units} · {d.data_type}</dd></div>
           <div><dt>Layout</dt><dd>{d.storage_layout} (schema v{d.schema_version})</dd></div>
-          <div><dt>Partitioning</dt><dd>{fmt(d.partition_duration_s)} s per file</dd></div>
+          <div><dt>Layouts</dt><dd>{d.layout_count} · {formatBytes(d.total_storage_bytes)} total</dd></div>
           <div><dt>Row group size</dt><dd>{fmt(d.row_group_size)} rows</dd></div>
           <div><dt>Compression</dt><dd>{d.compression} · raw values {formatBytes(d.raw_value_bytes)}</dd></div>
           {d.generator.params && <div><dt>Seed</dt><dd>{d.generator.params.seed}</dd></div>}
@@ -89,7 +87,7 @@ function Overview({ dataset: d, files }: { dataset: DatasetDetail; files: Parque
             </ul>
           </>
         )}
-        <h3>Parquet files</h3>
+        <h3>Parquet files of the primary layout</h3>
         <div className="table-wrap">
           <table>
             <thead>
@@ -114,7 +112,9 @@ function Overview({ dataset: d, files }: { dataset: DatasetDetail; files: Parque
   );
 }
 
-function QueryView({ dataset, limit }: { dataset: DatasetDetail; limit: number }) {
+function QueryView({ dataset, limit, layouts }: { dataset: DatasetDetail; limit: number; layouts: StorageLayout[] }) {
+  const [layoutId, setLayoutId] = useState(dataset.layout_id);
+  const applied = useRef<Selection | null>(null);
   const initial = useMemo(() => initialSelection(dataset, limit), [dataset, limit]);
   const [draft, setDraft] = useState<Draft>(() => toDraft(initial));
   const [result, setResult] = useState<Measurements | null>(null);
@@ -123,7 +123,8 @@ function QueryView({ dataset, limit }: { dataset: DatasetDetail; limit: number }
   const controller = useRef<AbortController | null>(null);
 
   const query = useCallback(
-    async (selection: Selection) => {
+    async (selection: Selection, layout: string) => {
+      applied.current = selection;
       const problem = selectionError(selection);
       controller.current?.abort();
       if (problem) {
@@ -137,7 +138,7 @@ function QueryView({ dataset, limit }: { dataset: DatasetDetail; limit: number }
       setLoading(true);
       setError(null);
       try {
-        setResult(await api.measurements(dataset.id, toQuery(dataset, selection), current.signal));
+        setResult(await api.measurements(dataset.id, toQuery(dataset, selection), current.signal, layout));
       } catch (e) {
         if (isAbort(e)) return;
         setResult(null);
@@ -150,17 +151,17 @@ function QueryView({ dataset, limit }: { dataset: DatasetDetail; limit: number }
   );
 
   useEffect(() => {
-    query(initial);
+    query(initial, dataset.layout_id);
     return () => controller.current?.abort();
-  }, [query, initial]);
+  }, [query, initial, dataset.layout_id]);
 
   const apply = (selection: Selection) => {
     setDraft(toDraft(selection));
-    query(selection);
+    query(selection, layoutId);
   };
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    query(fromDraft(draft));
+    query(fromDraft(draft), layoutId);
   };
   const estimate = estimateSamples(dataset, fromDraft(draft));
   const truncated = dataset.n_samples * dataset.n_channels > limit;
@@ -168,7 +169,21 @@ function QueryView({ dataset, limit }: { dataset: DatasetDetail; limit: number }
   return (
     <>
       <section className="card">
-        <h2>Range selection</h2>
+        <div className="card-head">
+          <h2>Range selection</h2>
+          <Field label="Storage layout">
+            {(fid) => (
+              <select id={fid} value={layoutId} onChange={(e) => {
+                setLayoutId(e.target.value);
+                query(applied.current ?? initial, e.target.value);
+              }}>
+                {layouts.map((l) => (
+                  <option key={l.id} value={l.id}>{l.name} · {describeLayout(l)}</option>
+                ))}
+              </select>
+            )}
+          </Field>
+        </div>
         <form className="range" onSubmit={submit} noValidate aria-label="Range selection">
           {KEYS.map(([key, label]) => (
             <Field key={key} label={label}>
@@ -215,12 +230,20 @@ function QueryView({ dataset, limit }: { dataset: DatasetDetail; limit: number }
             <h2>Query statistics</h2>
             <dl className="stats">
               <Stat label="Execution time" value={`${fmt(result.stats.elapsed_ms, 1)} ms`} testId="stat-elapsed" />
-              <Stat label="Files read" value={`${result.stats.files_read} / ${result.stats.files_total}`} testId="stat-files" />
+              <Stat label="Metadata lookup" value={`${fmt(result.stats.metadata_lookup_ms, 1)} ms`} />
+              <Stat label="Parquet retrieval" value={`${fmt(result.stats.parquet_retrieval_ms, 1)} ms`} />
+              <Stat label="Candidate files" value={fmt(result.stats.files_candidates)} />
+              <Stat label="Files accessed" value={`${result.stats.files_read} / ${result.stats.files_total}`} testId="stat-files" />
+              <Stat label="Accessed file size" value={formatBytes(result.stats.accessed_file_bytes)} />
               <Stat label="Row groups read" value={`${result.stats.row_groups_read} / ${result.stats.row_groups_total}`} />
               <Stat label="Rows scanned" value={fmt(result.stats.rows_scanned)} testId="stat-scanned" />
               <Stat label="Rows returned" value={fmt(result.stats.rows_returned)} testId="stat-returned" />
-              <Stat label="Data read" value={formatBytes(result.stats.bytes_read)} />
+              <Stat label="Decoded column chunks" value={formatBytes(result.stats.bytes_read)} />
             </dl>
+            <p className="muted note">
+              Accessed file size is the total size of the opened files. Decoded column chunks is the compressed size of
+              the columns used, from Parquet metadata. Neither measures physical disk reads.
+            </p>
           </section>
         </div>
       )}

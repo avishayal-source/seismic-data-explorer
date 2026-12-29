@@ -43,6 +43,7 @@ class QueryResult:
     timestamps_us: np.ndarray
     values: np.ndarray  # (n_times, n_channels)
     stats: dict[str, Any]
+    layout_id: UUID
 
 
 def dataset_axis(dataset: dict[str, Any]) -> TimeAxis:
@@ -99,11 +100,21 @@ class QueryEngine:
         end: datetime | None = None,
         min_channel: int | None = None,
         max_channel: int | None = None,
+        layout_id: UUID | None = None,
     ) -> QueryResult:
         began = time.perf_counter()
+        with self.catalog.session():
+            return self._query(began, dataset_id, start, end, min_channel, max_channel, layout_id)
+
+    def _query(self, began: float, dataset_id: UUID, start: datetime | None, end: datetime | None,
+               min_channel: int | None, max_channel: int | None, layout_id: UUID | None) -> QueryResult:
         dataset = self.catalog.get_dataset(dataset_id)
         plan = plan_query(dataset, start, end, min_channel, max_channel, self.max_samples)
+        layout = self.catalog.get_layout(layout_id or dataset["layout_id"], dataset["id"])
+        lookup = time.perf_counter() - began
         read = ReadStats()
+        retrieval = 0.0
+        candidates = 0
         values = np.empty((plan.n_times, plan.n_channels), dtype=np.float32)
         timestamps = np.empty(0, dtype=np.int64)
         matched = 0
@@ -111,8 +122,16 @@ class QueryEngine:
             axis = dataset_axis(dataset)
             timestamps = axis.timestamps_us(plan.first, plan.stop)
             lo, hi = int(timestamps[0]), int(timestamps[-1])
-            files = self.catalog.find_files(dataset_id, lo, hi, plan.min_channel, plan.max_channel)
-            for chunk in self.store.read(files, lo, hi, plan.min_channel, plan.max_channel, read):
+            mark = time.perf_counter()
+            candidates, files = self.catalog.find_files(layout, lo, hi, plan.min_channel, plan.max_channel)
+            lookup += time.perf_counter() - mark
+            chunks = self.store.read(files, lo, hi, plan.min_channel, plan.max_channel, read)
+            while True:
+                mark = time.perf_counter()
+                chunk = next(chunks, None)
+                retrieval += time.perf_counter() - mark
+                if chunk is None:
+                    break
                 rows = np.searchsorted(timestamps, chunk.timestamps_us)
                 if rows.max() >= len(timestamps) or not np.array_equal(timestamps[rows], chunk.timestamps_us):
                     raise StorageInconsistencyError("Stored timestamps do not match the dataset sampling grid")
@@ -124,9 +143,13 @@ class QueryEngine:
                 )
 
         stats = {
-            "elapsed_ms": round((time.perf_counter() - began) * 1000, 2),
-            "files_total": dataset["file_count"],
+            "elapsed_ms": round((time.perf_counter() - began) * 1000, 3),
+            "metadata_lookup_ms": round(lookup * 1000, 3),
+            "parquet_retrieval_ms": round(retrieval * 1000, 3),
+            "files_total": layout["file_count"],
+            "files_candidates": candidates,
             "files_read": read.files_read,
+            "accessed_file_bytes": read.accessed_file_bytes,
             "row_groups_total": read.row_groups_total,
             "row_groups_read": read.row_groups_read,
             "rows_scanned": read.rows_scanned,
@@ -134,4 +157,4 @@ class QueryEngine:
             "bytes_read": read.bytes_read,
             "sample_limit": self.max_samples,
         }
-        return QueryResult(dataset_id, plan, timestamps, values, stats)
+        return QueryResult(dataset_id, plan, timestamps, values, stats, layout["id"])

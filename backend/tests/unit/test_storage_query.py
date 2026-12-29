@@ -1,3 +1,4 @@
+import contextlib
 from dataclasses import replace
 from datetime import timedelta
 
@@ -97,16 +98,23 @@ class FakeCatalog:
     def __init__(self, dataset, files):
         self.dataset, self.files = dataset, files
 
+    def session(self):
+        return contextlib.nullcontext()
+
     def get_dataset(self, _):
         return self.dataset
 
+    def get_layout(self, *_):
+        return {"id": "ds", "file_count": len(self.files)}
+
     def find_files(self, _, lo, hi, c0, c1):
-        return [f for f in self.files if f.start_us <= hi and f.end_us >= lo]
+        found = [f for f in self.files if f.start_us <= hi and f.end_us >= lo]
+        return len(found), found
 
 
 def _dataset(raw, files):
     meta = raw.metadata
-    return {"start_time": meta.start_time, "sampling_frequency_hz": meta.sampling_frequency_hz,
+    return {"id": "ds", "layout_id": "ds", "start_time": meta.start_time, "sampling_frequency_hz": meta.sampling_frequency_hz,
             "n_samples": meta.n_samples, "n_channels": meta.n_channels, "file_count": len(files)}
 
 

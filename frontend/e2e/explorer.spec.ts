@@ -89,3 +89,82 @@ test("generate, import and explore a dataset", async ({ page }) => {
   expect(external).toEqual([]);
   expect(errors).toEqual([]);
 });
+
+test("create storage layouts and benchmark them", async ({ page, request }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  const source = await (await request.post("/api/sources/generate", {
+    data: { name: "Layout survey", duration_s: 4, n_channels: 16, seed: 77 },
+  })).json();
+  const dataset = await (await request.post("/api/datasets/import", { data: { source_id: source.id, partition_duration_s: 1 } })).json();
+
+  await page.goto(`/#/storage/${dataset.id}`);
+  await expect(page.getByRole("heading", { name: "Storage Manager" })).toBeVisible();
+  const layouts = page.getByRole("region", { name: "Storage layouts" });
+  await expect(layouts.locator("tbody tr")).toHaveCount(1);
+
+  await page.getByLabel("Layout name").fill("Spatial eight");
+  await page.getByLabel("Partitioning strategy").selectOption("spatial");
+  await page.getByLabel("Channels per partition").fill("8");
+  await page.getByLabel("Compression", { exact: true }).selectOption("snappy");
+  await expect(page.getByLabel(/Compression level/)).toHaveCount(0);
+  await page.getByRole("button", { name: "Create layout" }).click();
+  await expect(layouts.locator("tbody tr")).toHaveCount(2);
+  const files = page.getByRole("table", { name: "Layout files" });
+  await expect(files.locator("tbody tr")).toHaveCount(2);
+
+  await files.getByRole("button", { name: "partition-00001.parquet" }).click();
+  const detail = page.getByRole("region", { name: "Parquet file details" });
+  await expect(detail).toContainText("partition-00001.parquet");
+  await expect(detail).toContainText("8–15");
+  await expect(detail).toContainText("SNAPPY");
+  await expect.poll(() => page.getByRole("img", { name: "Partition map" }).evaluate((el: any) => el.data?.[0]?.z.length)).toBe(2);
+
+  await page.getByLabel("Layout name").fill("Grid");
+  await page.getByLabel("Partitioning strategy").selectOption("time_spatial");
+  await page.getByLabel("Time partition (s)").fill("1");
+  await page.getByLabel("Compression", { exact: true }).selectOption("zstd");
+  await page.getByLabel(/Compression level/).fill("3");
+  await page.getByRole("button", { name: "Create layout" }).click();
+  await expect(files.locator("tbody tr")).toHaveCount(8);
+
+  await page.getByLabel("Channels per partition").fill("0");
+  await page.getByRole("button", { name: "Create layout" }).click();
+  await expect(page.getByRole("alert")).toContainText("channels_per_partition");
+
+  await page.getByRole("link", { name: "Performance Lab" }).click();
+  await expect(page.getByRole("group", { name: "Storage layouts" }).getByRole("checkbox")).toHaveCount(3);
+  await page.getByLabel("Repetitions").fill("2");
+  await page.getByLabel("Benchmark name").fill("E2E bench");
+  await page.getByRole("button", { name: "Run benchmark" }).click();
+  await expect(page.getByTestId("correctness")).toHaveText("All 15 results correct");
+  await expect(page.getByRole("table", { name: "Latency comparison" }).locator("tbody tr")).toHaveCount(15);
+  await expect.poll(() => page.getByRole("img", { name: "Query latency chart" }).evaluate((el: any) => el.data?.length)).toBe(3);
+
+  await page.getByLabel("Repetitions").fill("1");
+  await page.getByLabel("Benchmark name").fill("Second bench");
+  await page.getByRole("button", { name: "Run benchmark" }).click();
+  const results = page.getByRole("region", { name: "Benchmark results" });
+  await expect(results).toContainText("Second bench");
+  await page.getByRole("list", { name: "Benchmark history" }).getByText("E2E bench").click();
+  await expect(results).toContainText("E2E bench");
+  await expect(results).toContainText("2 repetitions");
+
+  await page.getByRole("link", { name: "Explorer" }).click();
+  await expect(page.getByTestId("stat-returned")).toHaveText("6,400");
+  await page.getByLabel("Storage layout").selectOption({ index: 1 });
+  await expect(page.getByTestId("stat-files")).toHaveText("2 / 2");
+  await expect(page.getByTestId("stat-returned")).toHaveText("6,400");
+
+  await page.getByRole("link", { name: "Storage Manager" }).click();
+  await page.getByRole("button", { name: "Delete Grid" }).click();
+  await page.getByRole("button", { name: "Confirm delete" }).click();
+  await expect(layouts.locator("tbody tr")).toHaveCount(2);
+
+  await page.setViewportSize({ width: 390, height: 900 });
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await page.getByRole("link", { name: "Performance Lab" }).click();
+  await expect(results).toContainText("Second bench");
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  expect(errors).toEqual([]);
+});

@@ -121,3 +121,47 @@ th { position: sticky; top: 0; background: #f8fafb; }
   .waveform { height: 220px; }
   .details div { flex-direction: column; gap: 0; }
 }
+
+.topbar { flex-wrap: wrap; }
+nav { display: flex; gap: 4px; flex-wrap: wrap; }
+nav a { color: #c8d4df; text-decoration: none; padding: 6px 12px; border-radius: 6px; font-weight: 550; }
+nav a[aria-current="page"] { background: #2c4256; color: #fff; }
+a { color: var(--accent); }
+.page { padding: 16px; max-width: 1600px; margin: 0 auto; }
+.page-head { margin-bottom: 0; }
+.page-head .field { min-width: 280px; }
+.split { display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: 12px; align-items: start; }
+.grid-halves { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.note { margin-top: 8px; font-size: 12px; }
+.wrap { overflow-wrap: anywhere; }
+.wide { width: 100%; }
+tr.selected td { background: #e6f2f6; }
+.table-wrap.tall { max-height: 560px; }
+td button { padding: 4px 10px; }
+button.link { background: none; border: 0; color: var(--accent); padding: 0; text-decoration: underline; text-underline-offset: 2px; }
+button.danger { background: #a33030; border-color: #a33030; }
+.tag { margin-left: 6px; font-size: 11px; background: #e8edf1; border-radius: 4px; padding: 1px 5px; color: var(--muted); }
+.plot.medium { height: 320px; }
+.plot.small { height: 240px; }
+fieldset { border: 1px solid var(--border); border-radius: 8px; margin: 0; padding: 8px 10px; min-width: 0; }
+legend { font-size: 12px; color: var(--muted); padding: 0 4px; }
+.check { display: flex; gap: 8px; align-items: flex-start; padding: 3px 0; overflow-wrap: anywhere; }
+.check input { width: auto; margin-top: 3px; }
+.badge { border-radius: 999px; padding: 4px 12px; font-weight: 600; }
+.badge.ok { background: #dff2e8; color: #1d6b4a; }
+.badge.fail { background: #fdecec; color: #8a1f1f; }
+.ok-text { color: #1d6b4a; font-weight: 600; }
+.fail-text { color: #a33030; font-weight: 600; }
+.swatch { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 6px; }
+h4 { margin: 0 0 8px; }
+.error.list { display: block; margin: 8px 0 0; padding-left: 28px; }
+.card-head .field select { max-width: 100%; }
+@media (max-width: 960px) {
+  .split { grid-template-columns: minmax(0, 1fr); }
+  .page { padding: 10px; }
+  .page-head .field { min-width: 0; width: 100%; }
+}
+.card-head .field label { white-space: nowrap; }
+@media (min-width: 1400px) {
+  .grid-halves { grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr); }
+}

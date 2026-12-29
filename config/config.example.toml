@@ -9,12 +9,16 @@ database_url = "postgresql:///seismic"
 
 [storage]
 data_dir = "../data"
+partition_strategy = "time"   # time, spatial or time_spatial
 partition_duration_s = 2.0
+channels_per_partition = 8
 row_group_size = 8192
 compression = "zstd"
+compression_level = 0         # 0 uses the codec default
 
 [limits]
 max_query_samples = 250000
+max_benchmark_samples = 1000000
 max_generated_samples = 5000000
 
 [server]

@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
+from uuid import UUID
 
 from pydantic import ValidationError
 
 from .app import Explorer
-from .config import COMPRESSION_CODECS, load_settings
+from .benchmark import PATTERNS, BenchmarkRequest
+from .config import COMPRESSION_CODECS, STRATEGIES, load_settings
 from .errors import ConflictError, ExplorerError
 from .generator import GeneratorParams, generate_raw
 
@@ -47,10 +50,21 @@ _GENERATOR_FLAGS = {
 }
 
 
+_STORAGE_FLAGS = ("strategy", "partition_duration_s", "channels_per_partition", "row_group_size",
+                  "compression", "compression_level")
+
+
 def _storage_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--strategy", choices=STRATEGIES)
     parser.add_argument("--partition-duration-s", type=float)
+    parser.add_argument("--channels-per-partition", type=int)
     parser.add_argument("--row-group-size", type=int)
-    parser.add_argument("--compression", choices=COMPRESSION_CODECS)
+    parser.add_argument("--compression", choices=(*COMPRESSION_CODECS, "uncompressed"))
+    parser.add_argument("--compression-level", type=int)
+
+
+def _options(explorer: Explorer, args: argparse.Namespace):
+    return explorer.storage_options(**{k: getattr(args, k) for k in _STORAGE_FLAGS})
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -58,7 +72,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", help="Path to a TOML configuration file (or set SDE_CONFIG)")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    commands.add_parser("init-db", help="Create the catalog schema if it does not exist")
+    commands.add_parser("init-db", help="Create or migrate the catalog schema")
 
     gen = commands.add_parser("generate", help="Write a synthetic raw dataset to a directory")
     gen.add_argument("output", type=Path, help="Directory to create")
@@ -71,6 +85,19 @@ def build_parser() -> argparse.ArgumentParser:
     ingest = commands.add_parser("ingest", help="Ingest a raw dataset directory into Parquet and the catalog")
     ingest.add_argument("directory", type=Path)
     _storage_flags(ingest)
+
+    layout = commands.add_parser("add-layout", help="Create another storage layout for a dataset")
+    layout.add_argument("dataset_id", type=UUID)
+    layout.add_argument("--name")
+    _storage_flags(layout)
+
+    bench = commands.add_parser("benchmark", help="Compare the storage layouts of a dataset")
+    bench.add_argument("dataset_id", type=UUID)
+    bench.add_argument("--layout", type=UUID, action="append", help="Layout to include (repeatable; default all)")
+    bench.add_argument("--pattern", choices=PATTERNS, action="append", help="Pattern to run (repeatable; default all)")
+    bench.add_argument("--repetitions", type=int, default=5)
+    bench.add_argument("--seed", type=int, default=0)
+    bench.add_argument("--name")
 
     commands.add_parser("demo", help="Generate and ingest the reproducible demonstration dataset")
     commands.add_parser("serve", help="Run the API server")
@@ -92,13 +119,18 @@ def main(argv: list[str] | None = None) -> int:
             explorer.catalog.initialize()
             print("Catalog schema is ready")
         elif args.command == "ingest":
-            options = explorer.storage_options(
-                partition_duration_s=args.partition_duration_s,
-                row_group_size=args.row_group_size,
-                compression=args.compression,
-            )
+            options = _options(explorer, args)
             dataset = explorer.ingestion.ingest_path(args.directory, options)
             print(f"Ingested dataset {dataset['id']} ({dataset['row_count']:,} rows in {dataset['file_count']} files)")
+        elif args.command == "add-layout":
+            created = explorer.layouts.create(args.dataset_id, _options(explorer, args), args.name)
+            print(f"Created layout {created['id']} ({created['file_count']} files, {created['storage_bytes']:,} bytes)")
+        elif args.command == "benchmark":
+            ids = args.layout or [l["id"] for l in explorer.catalog.list_layouts(args.dataset_id)]
+            run = explorer.benchmarks.run(BenchmarkRequest(
+                dataset_id=args.dataset_id, layout_ids=ids, patterns=args.pattern or list(PATTERNS),
+                repetitions=args.repetitions, seed=args.seed, name=args.name))
+            print(json.dumps(run, indent=2, default=str))
         elif args.command == "demo":
             explorer.catalog.initialize()
             _demo(explorer)

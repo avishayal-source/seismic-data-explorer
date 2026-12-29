@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,22 +12,14 @@ from .catalog import Catalog
 from .config import Settings
 from .errors import ConflictError, ExplorerError, NotFoundError
 from .generator import GeneratorParams, generate_raw
-from .raw import RawMetadata, load_raw
-from .storage import LAYOUT, SCHEMA_VERSION, MeasurementStore, StorageOptions
-from .timeaxis import from_us, to_us
-
-
-def source_checksum(meta: RawMetadata) -> str:
-    """Identify a measurement series by its values and coordinates."""
-    identity = "|".join(map(str, (
-        meta.measurements_sha256, to_us(meta.start_time), meta.sampling_frequency_hz,
-        meta.channel_spacing_m, meta.distance_origin_m,
-    )))
-    return hashlib.sha256(identity.encode()).hexdigest()
+from .layouts import write_layout
+from .raw import load_raw, source_checksum
+from .storage import SCHEMA_VERSION, ParquetStore, StorageOptions
+from .timeaxis import from_us
 
 
 class IngestionService:
-    def __init__(self, settings: Settings, catalog: Catalog, store: MeasurementStore) -> None:
+    def __init__(self, settings: Settings, catalog: Catalog, store: ParquetStore) -> None:
         self.settings = settings
         self.catalog = catalog
         self.store = store
@@ -96,7 +87,7 @@ class IngestionService:
                 meta = raw.metadata
                 if source_checksum(meta) != source["checksum"]:
                     raise ConflictError(f"Raw data for source '{source['name']}' changed after registration")
-                files = self.store.write(str(dataset_id), raw, options)
+                layout, files = write_layout(self.store, raw, options, dataset_id, dataset_id)
                 axis = meta.axis
                 dataset = {
                     "id": dataset_id,
@@ -112,7 +103,7 @@ class IngestionService:
                     "units": meta.units,
                     "data_type": meta.dtype,
                     "schema_version": SCHEMA_VERSION,
-                    "storage_layout": LAYOUT,
+                    "storage_layout": options.layout_name,
                     "partition_duration_s": options.partition_duration_s,
                     "row_group_size": options.row_group_size,
                     "compression": options.compression,
@@ -122,7 +113,7 @@ class IngestionService:
                         "input_format": f"{meta.format}/v{meta.format_version}",
                     }],
                 }
-                self.catalog.register_dataset(dataset, files, {
+                self.catalog.register_dataset(dataset, layout, files, {
                     "source_id": source_id,
                     "dataset_id": dataset_id,
                     "input_path": source["raw_path"],
