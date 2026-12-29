@@ -13,7 +13,55 @@ A standalone application for generating synthetic seismic data, storing it in pa
 - Selective queries by time and channel range, with a sample limit and execution statistics.
 - A React and Plotly explorer with dataset management, a heatmap and channel waveforms.
 
-See [docs/architecture.md](docs/architecture.md) for the design and data formats.
+## Architecture
+
+The React frontend talks to a FastAPI backend, and the command line uses the same backend services. Measurements live in Parquet files on disk, while PostgreSQL keeps the catalog of datasets, layouts, files and benchmark results.
+
+```mermaid
+flowchart TB
+  UI["Browser app: React + Plotly.js<br/>Explorer, Storage Manager, Performance Lab"]
+  API["FastAPI REST API"]
+  CLI["Command line"]
+
+  subgraph SVC["Backend services: Python"]
+    GEN["Synthetic data generator"]
+    ING["Ingestion service"]
+    LAY["Layout service"]
+    BEN["Benchmark runner"]
+    QRY["Query engine"]
+  end
+
+  STO["Parquet store"]
+  CAT["Catalog client"]
+
+  RAW[("Raw datasets<br/>metadata.json + measurements.npy")]
+  PQ[("Parquet layouts<br/>time, spatial and time-spatial")]
+  PG[("PostgreSQL catalog<br/>datasets, layouts, files, benchmarks")]
+
+  UI --> API
+  API --> SVC
+  CLI --> SVC
+  ING --> GEN
+  BEN --> QRY
+  BEN -. reference data .-> LAY
+  GEN --> RAW
+  ING --> RAW
+  LAY --> RAW
+  ING --> STO
+  LAY --> STO
+  QRY --> STO
+  SVC --> CAT
+  API --> CAT
+  STO --> PQ
+  CAT --> PG
+```
+
+- **Generation and ingestion:** the generator writes a raw dataset, and the ingestion service validates it and stores a first Parquet layout.
+- **Layouts:** the layout service adds or removes further physical layouts of the same dataset, each in its own directory.
+- **Queries:** the query engine uses the catalog to find the Parquet files of one layout that overlap the requested time and channel range, and reads only the matching row groups.
+- **Benchmarks:** the benchmark runner sends the same queries to several layouts, checks the results, and saves the measurements to PostgreSQL.
+
+[docs/architecture.md](docs/architecture.md) covers the modules, data formats, API and migration in detail.
 
 ## Requirements
 
